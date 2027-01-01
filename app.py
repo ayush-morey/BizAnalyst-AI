@@ -220,7 +220,84 @@ elif page == "Business Insights":
 
 elif page == "AI Analyst":
     st.header("🤖 Universal AI Business Analyst")
-    api_key = st.sidebar.text_input("Enter Gemini API Key", type="password")
+
+    import hmac
+    import threading
+    import time
+
+    try:
+        server_key = str(st.secrets.get("GEMINI_API_KEY", ""))
+        private_code = str(st.secrets.get("DEMO_ACCESS_CODE", ""))
+    except Exception:
+        server_key = ""
+        private_code = ""
+
+    @st.cache_resource
+    def demo_usage():
+        return {"lock": threading.Lock(), "requests": []}
+
+    def reserve_demo_request():
+        usage = demo_usage()
+        now = time.monotonic()
+
+        with usage["lock"]:
+
+            usage["requests"] = [
+                t for t in usage["requests"]
+                if now - t < 86400
+            ]
+
+            if len(usage["requests"]) >= 30:
+                return False
+
+            if sum(now - t < 60 for t in usage["requests"]) >= 3:
+                return False
+
+            usage["requests"].append(now)
+
+            return True
+
+    modes = ["Use my own Gemini API key"]
+
+    if server_key and private_code:
+        modes.insert(0, "Use demo access")
+
+    mode = st.sidebar.radio("AI Access Method", modes)
+
+    using_demo = mode == "Use demo access"
+
+    api_key = ""
+
+    if using_demo:
+
+        entered_code = st.sidebar.text_input(
+            "Enter Demo Access Code",
+            type="password"
+        )
+
+        if entered_code and hmac.compare_digest(
+            entered_code.encode(),
+            private_code.encode()
+        ):
+            api_key = server_key
+            st.sidebar.success("Demo access authorized!")
+
+        elif entered_code:
+            st.sidebar.warning("Incorrect demo access code.")
+
+        used = st.session_state.get("demo_uses", 0)
+
+        st.sidebar.caption(
+            f"Demo questions remaining: {max(0, 5-used)}"
+        )
+
+    else:
+
+        api_key = st.sidebar.text_input(
+            "Enter Gemini API Key",
+            type="password"
+        )
+
     consent = st.checkbox("Allow dataset column names and SQL query results to be sent to Gemini AI.",
                          key="consent_"+dataset_id)
     context = dataset_id + signature
@@ -235,7 +312,23 @@ elif page == "AI Analyst":
             st.markdown(message["content"])
     if api_key and consent:
         question = st.chat_input("Ask about your selected dataset...")
+
         if question:
+
+            if using_demo:
+
+                used = st.session_state.get("demo_uses", 0)
+
+                if used >= 5:
+                    st.warning("Session demo limit reached.")
+                    st.stop()
+
+                if not reserve_demo_request():
+                    st.warning("Shared demo limit reached. Try again later.")
+                    st.stop()
+
+                st.session_state.demo_uses = used + 1
+
             st.session_state.messages_v2.append({"role": "user", "content": question})
             with st.chat_message("user"):
                 st.markdown(question)
@@ -248,7 +341,7 @@ elif page == "AI Analyst":
                 except Exception as e:
                     st.error(f"AI request failed: {type(e).__name__} | Status: {getattr(e, 'code', 'Unknown')}")
     else:
-        st.info("Enter your API key and confirm data sharing to use the chatbot. Avoid confidential data.")
+        st.info("Choose an AI access method, enter your credentials and confirm data sharing.")
     st.caption("Questions are processed independently; the visible chat history is not sent to the model.")
 
 elif page == "Reports":

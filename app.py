@@ -1,417 +1,266 @@
+"""BizAnalyst AI 2.0 — universal Streamlit dashboard.
 
-import streamlit as st
-import pandas as pd
-import plotly.express as px
+Keep this file beside universal_agent.py and cleaned_superstore.csv (optional).
+"""
+import hashlib
+import io
+import re
 from pathlib import Path
 
+import pandas as pd
+import plotly.express as px
+import streamlit as st
 
-px.defaults.color_discrete_sequence = [
-    "#38BDF8",
-    "#818CF8",
-    "#2DD4BF",
-    "#2563EB",
-    "#A78BFA"
-]
-
-# PAGE CONFIGURATION
-st.set_page_config(
-    page_title="BizAnalyst AI",
-    page_icon="📊",
-    layout="wide"
-)
-
-
+st.set_page_config(page_title="BizAnalyst AI 2.0", page_icon="📊", layout="wide")
 st.markdown("""
 <style>
-
-[data-testid="stMetric"] {
-    background-color: #1E293B;
-    border: 1px solid #334155;
-    border-radius: 15px;
-    padding: 20px;
-    box-shadow: 0 4px 12px rgba(0,0,0,0.2);
-}
-
-[data-testid="stMetricValue"] {
-    color: #38BDF8;
-    font-size: 28px;
-    font-weight: 700;
-}
-
-[data-testid="stMetricLabel"] {
-    color: #CBD5E1;
-}
-
-[data-testid="stSidebar"] {
-    border-right: 1px solid #334155;
-}
-
-.stButton > button {
-    border-radius: 10px;
-    font-weight: 600;
-}
-
-h1, h2, h3 {
-    font-weight: 700;
-}
-
+[data-testid="stMetric"] {background:#1E293B;border:1px solid #334155;
+    border-radius:15px;padding:16px;}
+[data-testid="stMetricValue"] {color:#38BDF8;font-weight:700;font-size:25px;}
+[data-testid="stSidebar"] {border-right:1px solid #334155;}
+.stButton > button {border-radius:10px;}
 </style>
 """, unsafe_allow_html=True)
+px.defaults.color_discrete_sequence = ["#38BDF8", "#818CF8", "#2DD4BF", "#2563EB", "#A78BFA"]
 
 
-# SIDEBAR
-st.sidebar.title("📊 BizAnalyst AI")
-st.sidebar.caption("Intelligent Business Analytics")
+def normalized(name):
+    return re.sub(r"[^a-z0-9]", "", str(name).lower())
 
-page = st.sidebar.radio(
-    "Navigation",
-    [
-        "Overview",
-        "Data Explorer",
-        "Business Insights",
-        "AI Analyst",
-        "Reports"
-    ]
-)
 
+def business_kpis(data):
+    mapping = {normalized(c): c for c in data.columns}
+
+    def numeric(*names):
+        for name in names:
+            col = mapping.get(name)
+            if col is not None and pd.api.types.is_numeric_dtype(data[col]):
+                return col
+        return None
+
+    sales = numeric("sales", "revenue", "totalsales")
+    profit = numeric("profit", "totalprofit", "netprofit")
+    qty = numeric("quantity", "orderquantity", "unitssold")
+    metrics = {}
+    for name, col in [("Total Sales", sales), ("Total Profit", profit),
+                      ("Total Quantity", qty)]:
+        if col is not None:
+            value = data[col].sum(min_count=1)
+            metrics[name] = f"{value:,.2f}" if pd.notna(value) else "N/A"
+    if sales is not None and profit is not None:
+        s, p = data[sales].sum(min_count=1), data[profit].sum(min_count=1)
+        if pd.notna(s) and pd.notna(p) and s != 0:
+            metrics["Profit Margin"] = f"{100*p/s:.2f}%"
+    for label, aliases in [("Unique Orders", ["orderid", "ordid"]),
+                           ("Unique Customers", ["customerid", "custid"])]:
+        col = next((mapping[n] for n in aliases if n in mapping), None)
+        if col is not None:
+            metrics[label] = f"{data[col].nunique():,}"
+    metrics["Total Records"] = f"{len(data):,}"
+    return metrics
+
+
+def group_chart(data, grouping, measure, method, title):
+    # Use unique internal names so arbitrary source headers cannot collide.
+    source = pd.DataFrame({"Group": data[grouping].astype("string").fillna("(Missing)")})
+    if method == "Count records":
+        summary = source.groupby("Group").size().rename("Value").reset_index()
+    else:
+        source["Value"] = data[measure]
+        grouped = source.groupby("Group")["Value"]
+        summary = (grouped.sum(min_count=1) if method == "Sum" else grouped.mean()).dropna().reset_index()
+    summary = summary.nlargest(15, "Value").sort_values("Value")
+    fig = px.bar(summary, x="Value", y="Group", orientation="h", color="Value",
+                 title=title, color_continuous_scale="Teal")
+    fig.update_layout(xaxis_title="Records" if method == "Count records" else f"{method} of {measure}",
+                      yaxis_title=grouping, coloraxis_showscale=False)
+    return fig, summary
+
+
+st.sidebar.title("📊 BizAnalyst AI 2.0")
+st.sidebar.caption("Universal AI Data Analyst")
+page = st.sidebar.radio("Navigation", ["Overview", "Data Explorer", "Business Insights", "AI Analyst", "Reports"])
 st.sidebar.divider()
-
-uploaded_file = st.sidebar.file_uploader(
-    "Upload Business Dataset",
-    type=["csv", "xlsx"]
-)
-
-# LOAD DATASET
+uploaded = st.sidebar.file_uploader("Upload Business Dataset", type=["csv", "xlsx"])
 try:
-    if uploaded_file is not None:
-        if uploaded_file.name.endswith(".csv"):
-            df = pd.read_csv(uploaded_file, encoding="latin1")
+    sheet = ""
+    if uploaded is not None:
+        raw = uploaded.getvalue()
+        name = uploaded.name
+        if name.lower().endswith(".csv"):
+            try:
+                df = pd.read_csv(io.BytesIO(raw))
+            except UnicodeDecodeError:
+                df = pd.read_csv(io.BytesIO(raw), encoding="latin1")
         else:
-            df = pd.read_excel(uploaded_file)
+            with pd.ExcelFile(io.BytesIO(raw)) as workbook:
+                sheet = st.sidebar.selectbox("Excel Sheet", workbook.sheet_names)
+                df = pd.read_excel(workbook, sheet_name=sheet)
     else:
         path = Path(__file__).parent / "cleaned_superstore.csv"
-        df = pd.read_csv(path)
-
+        if not path.exists():
+            st.title("BizAnalyst AI 2.0")
+            st.info("Upload a CSV or XLSX file using the sidebar to get started.")
+            st.stop()
+        name = path.name
+        raw = path.read_bytes()
+        df = pd.read_csv(io.BytesIO(raw))
 except Exception as e:
-    st.error(f"Unable to load dataset: {e}")
+    st.error(f"Unable to read dataset: {type(e).__name__}. Check the file format.")
     st.stop()
 
-df.columns = df.columns.str.strip()
-
-required = [
-    "Sales", "Profit", "Quantity", "Discount",
-    "Region", "Category", "Sub-Category", "Segment"
-]
-
-missing = [col for col in required if col not in df.columns]
-
-if missing:
-    st.error(f"Missing required columns: {missing}")
+if df.empty:
+    st.warning("The dataset contains no records.")
+    st.stop()
+df.columns = df.columns.map(str)
+if df.columns.duplicated().any() or df.columns.str.lower().duplicated().any():
+    st.error("Rename duplicate column headers before uploading.")
     st.stop()
 
-for col in ["Sales", "Profit", "Quantity", "Discount"]:
-    df[col] = pd.to_numeric(df[col], errors="coerce")
-
-if df[required].isna().any().any():
-    st.error("Dataset contains missing or invalid values.")
-    st.stop()
-
+dataset_id = hashlib.sha256(raw).hexdigest() + sheet
+numeric = list(df.select_dtypes(include="number").columns)
+# Avoid treating numeric identifier columns as business measures by default.
+measures = [c for c in numeric if not (normalized(c) == "id" or
+    re.search(r"(?:^|[ _])id$", c, re.I) or c.endswith("ID"))]
+categories = list(df.select_dtypes(include=["object", "string", "category", "bool"]).columns)
+# Low-cardinality numerical columns may be suitable groups as well.
+groups = [c for c in df.columns if 1 < df[c].nunique() <= 100 and (c in categories or c not in measures)]
+if not groups:
+    groups = [c for c in categories if df[c].nunique() > 0]
 st.sidebar.success(f"{len(df):,} records loaded")
+st.sidebar.subheader("Dynamic Filters")
+filtered = df
+signature = ""
+filter_cols = [c for c in groups if df[c].nunique() <= 100]
+if filter_cols:
+    selected_col = st.sidebar.selectbox("Filter column", [None]+filter_cols,
+                                       format_func=lambda v: "All records" if v is None else v,
+                                       key="filter_"+dataset_id)
+    if selected_col is not None:
+        labels = df[selected_col].astype("string").fillna("(Missing)")
+        options = sorted(labels.unique().tolist())
+        values = st.sidebar.multiselect("Select values", options, default=options,
+                                      key="values_"+dataset_id+selected_col)
+        filtered = df[labels.isin(values)].copy()
+        signature = repr((selected_col, values))
 
-# FILTERS
-st.sidebar.subheader("Business Filters")
-
-regions = st.sidebar.multiselect(
-    "Select Region",
-    sorted(df["Region"].unique()),
-    default=sorted(df["Region"].unique())
-)
-
-categories = st.sidebar.multiselect(
-    "Select Category",
-    sorted(df["Category"].unique()),
-    default=sorted(df["Category"].unique())
-)
-
-filtered_df = df[
-    df["Region"].isin(regions) &
-    df["Category"].isin(categories)
-]
-
-if filtered_df.empty:
-    st.warning("Please select at least one region and category.")
+if filtered.empty:
+    st.warning("No rows match your filters. Select more values.")
     st.stop()
 
-# KPI CALCULATIONS
-sales = filtered_df["Sales"].sum()
-profit = filtered_df["Profit"].sum()
-quantity = filtered_df["Quantity"].sum()
-margin = (profit / sales * 100) if sales else 0
-discount = filtered_df["Discount"].mean() * 100
-
-# HEADER
-st.title("📊 BizAnalyst AI")
-st.caption("Transforming Business Data into Intelligent Decisions")
-
+kpis = business_kpis(filtered)
+st.title("📊 BizAnalyst AI 2.0")
+st.caption(f"Universal Business Analytics | {name} | {len(filtered):,} selected records")
 st.divider()
 
-# OVERVIEW PAGE
 if page == "Overview":
-
     st.header("Business Performance Overview")
-
-    c1, c2, c3, c4, c5 = st.columns(5)
-
-    c1.metric("Total Sales", f"${sales:,.0f}")
-    c2.metric("Total Profit", f"${profit:,.0f}")
-    c3.metric("Units Sold", f"{quantity:,.0f}")
-    c4.metric("Profit Margin", f"{margin:.2f}%")
-    c5.metric("Avg. Discount", f"{discount:.2f}%")
-
-    st.divider()
-
+    columns = st.columns(3)
+    for i, (label, value) in enumerate(kpis.items()):
+        columns[i % 3].metric(label, value)
+    a, b, c = st.columns(3)
+    a.metric("Columns", len(filtered.columns))
+    b.metric("Missing Values", int(filtered.isna().sum().sum()))
+    c.metric("Identical Records", int(filtered.duplicated().sum()))
+    st.subheader("Dynamic Business Charts")
     left, right = st.columns(2)
-
-    category_sales = filtered_df.groupby(
-        "Category", as_index=False
-    )["Sales"].sum()
-
-    region_profit = filtered_df.groupby(
-        "Region", as_index=False
-    )["Profit"].sum()
-
     with left:
-        fig = px.bar(
-            category_sales,
-            x="Category",
-            y="Sales",
-            color="Category",
-            title="Sales by Category",
-            text_auto=".2s"
-        )
-        st.plotly_chart(fig)
-
+        if measures:
+            default = next((i for i, col in enumerate(measures) if normalized(col) in ("sales", "revenue")), 0)
+            measure = st.selectbox("Numerical column", measures, index=default)
+            st.plotly_chart(px.histogram(filtered, x=measure, title=f"Distribution of {measure}"))
+        else:
+            measure = None
+            st.info("No numerical business measures detected.")
     with right:
-        fig = px.bar(
-            region_profit,
-            x="Region",
-            y="Profit",
-            color="Region",
-            title="Profit by Region",
-            text_auto=".2s"
-        )
-        st.plotly_chart(fig)
+        if groups:
+            group = st.selectbox("Group by", groups)
+            methods = ["Count records"] if measure is None else ["Sum", "Average", "Count records"]
+            choice = st.selectbox("Aggregation", methods)
+            fig, _ = group_chart(filtered, group, measure, choice, "Group comparison")
+            st.plotly_chart(fig)
+        elif measure is not None:
+            st.plotly_chart(px.box(filtered, y=measure, title=f"Spread of {measure}"))
+        else:
+            st.info("Explore the dataset on the Data Explorer page.")
 
-    segment_sales = filtered_df.groupby(
-        "Segment", as_index=False
-    )["Sales"].sum()
-
-    fig = px.pie(
-        segment_sales,
-        names="Segment",
-        values="Sales",
-        hole=0.5,
-        title="Sales by Customer Segment"
-    )
-
-    st.plotly_chart(fig)
-
-# DATA EXPLORER PAGE
 elif page == "Data Explorer":
-
     st.header("Data Explorer")
-
-    c1, c2, c3 = st.columns(3)
-
-    c1.metric("Records", len(filtered_df))
-    c2.metric("Columns", len(filtered_df.columns))
-    c3.metric("Missing Values", int(filtered_df.isna().sum().sum()))
-
-    st.subheader("Dataset Preview")
-    st.dataframe(filtered_df)
-
+    st.dataframe(filtered)
+    st.subheader("Column Information")
+    st.dataframe(pd.DataFrame({"Column": filtered.columns,
+        "Data Type": filtered.dtypes.astype(str).values,
+        "Missing Values": filtered.isna().sum().values,
+        "Unique Values": filtered.nunique().values}))
     st.subheader("Statistical Summary")
-    st.dataframe(filtered_df.describe())
+    if measures:
+        st.dataframe(filtered[measures].describe())
+    st.caption("Identical records are retained. Review them before deleting.")
 
-    st.subheader("Data Quality")
-
-    st.write(
-        "Identical records:",
-        int(filtered_df.duplicated().sum())
-    )
-
-    st.info(
-        "Identical records are retained because "
-        "unique transaction IDs are unavailable."
-    )
-
-# BUSINESS INSIGHTS PAGE
 elif page == "Business Insights":
-
     st.header("Business Insights")
-
-    category = filtered_df.groupby("Category")["Sales"].sum()
-    region = filtered_df.groupby("Region")["Profit"].sum()
-
-    st.success(
-        f"Highest Sales Category: {category.idxmax()} "
-        f"(${category.max():,.2f})"
-    )
-
-    st.success(
-        f"Highest Profit Region: {region.idxmax()} "
-        f"(${region.max():,.2f})"
-    )
-
-    subcategory = filtered_df.groupby(
-        "Sub-Category", as_index=False
-    )["Profit"].sum()
-
-    loss = subcategory[subcategory["Profit"] < 0]
-
-    st.subheader("Loss-Making Subcategories")
-
-    if loss.empty:
-        st.success("No loss-making subcategories in this selection.")
-    else:
-        st.dataframe(loss)
-
-    fig = px.bar(
-        subcategory.sort_values("Profit"),
-        x="Profit",
-        y="Sub-Category",
-        orientation="h",
-        color="Profit",
-        color_continuous_scale="RdYlGn",
-        color_continuous_midpoint=0,
-        title="Sub-Category Profitability",
-        height=600
-    )
-
-    st.plotly_chart(fig)
-
-    st.subheader("Discount Analysis")
-
-    discount_data = filtered_df.groupby(
-        "Discount", as_index=False
-    )[["Sales", "Profit"]].sum()
-
-    fig = px.bar(
-        discount_data,
-        x="Discount",
-        y="Profit",
-        color="Profit",
-        title="Profit at Different Discount Levels"
-    )
-
-    st.plotly_chart(fig)
-
-# AI ANALYST PAGE
+    if groups:
+        group = st.selectbox("Group by", groups)
+        measure = st.selectbox("Measure", measures) if measures else None
+        method = st.selectbox("Aggregation", ["Sum", "Average", "Count records"] if measure else ["Count records"])
+        fig, summary = group_chart(filtered, group, measure, method, "Group performance")
+        if not summary.empty:
+            highest = summary.loc[summary["Value"].idxmax()]
+            st.success(f"Highest group: {highest['Group']} — {highest['Value']:,.2f}")
+        st.plotly_chart(fig)
+    if len(measures) >= 2:
+        st.subheader("Correlation Analysis")
+        selected_measures = st.multiselect("Columns to compare", measures, default=measures[:12])
+        if len(selected_measures) >= 2:
+            st.plotly_chart(px.imshow(filtered[selected_measures].corr(), text_auto=".2f",
+                                       color_continuous_scale="RdBu_r", zmin=-1, zmax=1))
+        st.caption("Correlation does not establish causation.")
+    if not groups and len(measures) < 2:
+        st.info("Use Data Explorer to inspect available columns.")
 
 elif page == "AI Analyst":
-
-    from ai_agent import ask_ai
-
-    st.header("🤖 AI Business Analyst")
-
-    st.caption(
-        "Ask business questions and get intelligent insights."
-    )
-
-    api_key = st.sidebar.text_input(
-        "Enter Gemini API Key",
-        type="password"
-    )
-
-    if not api_key:
-        st.info("Enter your Gemini API key in the sidebar.")
-
-    else:
-
-        st.success("API key entered. Ready to ask questions.")
-
-        if "messages" not in st.session_state:
-            st.session_state.messages = []
-
-        if st.button("Clear Chat"):
-            st.session_state.messages = []
-            st.rerun()
-
-        for message in st.session_state.messages:
-            with st.chat_message(message["role"]):
-                st.markdown(message["content"])
-
-        question = st.chat_input(
-            "Ask a question about your business data..."
-        )
-
+    st.header("🤖 Universal AI Business Analyst")
+    api_key = st.sidebar.text_input("Enter Gemini API Key", type="password")
+    consent = st.checkbox("Allow dataset column names and SQL query results to be sent to Gemini AI.",
+                         key="consent_"+dataset_id)
+    context = dataset_id + signature
+    if st.session_state.get("dataset_context") != context:
+        st.session_state.dataset_context = context
+        st.session_state.messages_v2 = []
+    if st.button("Clear Chat"):
+        st.session_state.messages_v2 = []
+        st.rerun()
+    for message in st.session_state.messages_v2:
+        with st.chat_message(message["role"]):
+            st.markdown(message["content"])
+    if api_key and consent:
+        question = st.chat_input("Ask about your selected dataset...")
         if question:
-
-            st.session_state.messages.append({
-                "role": "user",
-                "content": question
-            })
-
+            st.session_state.messages_v2.append({"role": "user", "content": question})
             with st.chat_message("user"):
                 st.markdown(question)
-
-            with st.chat_message("assistant"):
-
-                with st.spinner("Analyzing business data..."):
-
-                    try:
-                        answer = ask_ai(
-                            question,
-                            filtered_df,
-                            api_key
-                        )
-
-                        st.markdown(answer)
-
-                        st.session_state.messages.append({
-                            "role": "assistant",
-                            "content": answer
-                        })
-
-                    except Exception as e:
-                        st.error(
-                            f"AI request failed: {type(e).__name__} | Status: {getattr(e, 'code', 'Unknown')}"
-                        )
+            with st.chat_message("assistant"), st.spinner("Analyzing data..."):
+                try:
+                    from universal_agent import ask_universal_ai
+                    answer = ask_universal_ai(question, filtered, api_key)
+                    st.markdown(answer)
+                    st.session_state.messages_v2.append({"role": "assistant", "content": answer})
+                except Exception as e:
+                    st.error(f"AI request failed: {type(e).__name__} | Status: {getattr(e, 'code', 'Unknown')}")
+    else:
+        st.info("Enter your API key and confirm data sharing to use the chatbot. Avoid confidential data.")
+    st.caption("Questions are processed independently; the visible chat history is not sent to the model.")
 
 elif page == "Reports":
-
     st.header("Business Reports")
-
-    report = f"""
-BIZANALYST AI - BUSINESS PERFORMANCE REPORT
-
-Total Records: {len(filtered_df):,}
-Total Sales: ${sales:,.2f}
-Total Profit: ${profit:,.2f}
-Total Quantity Sold: {quantity:,.0f}
-Profit Margin: {margin:.2f}%
-Average Discount: {discount:.2f}%
-
-Selected Regions: {', '.join(regions)}
-Selected Categories: {', '.join(categories)}
-"""
-
+    report = f"BizAnalyst AI 2.0\nDataset: {name}\nRows: {len(filtered):,}\nColumns: {len(filtered.columns)}\n"
+    report += f"Missing Values: {filtered.isna().sum().sum()}\nIdentical Records: {filtered.duplicated().sum()}\n"
+    report += "\nBUSINESS KPIs\n" + "\n".join(f"{n}: {v}" for n,v in kpis.items())
+    if measures:
+        report += "\n\nSTATISTICAL SUMMARY\n" + filtered[measures].describe().to_string()
     st.text(report)
+    st.download_button("Download Business Report", report, "business_report.txt", "text/plain")
+    st.download_button("Download Filtered Dataset", filtered.to_csv(index=False), "filtered_dataset.csv", "text/csv")
 
-    st.download_button(
-        "Download Business Report",
-        data=report,
-        file_name="business_report.txt",
-        mime="text/plain"
-    )
-
-    st.download_button(
-        "Download Filtered Dataset",
-        data=filtered_df.to_csv(index=False),
-        file_name="business_data.csv",
-        mime="text/csv"
-    )
-
-# FOOTER
 st.divider()
-st.caption("BizAnalyst AI | Developed by Ayush Morey")
+st.caption("BizAnalyst AI 2.0 | Developed by Ayush Morey")
